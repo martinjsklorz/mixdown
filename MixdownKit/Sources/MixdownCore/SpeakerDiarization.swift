@@ -179,10 +179,9 @@ public enum SpeakerAssignment {
             tokens = evenlyPaced(TextTokens.tokens(in: segment.text), from: segment.start, to: segment.end)
             isTimed = false
         }
-        // Only turns near the segment can matter.
-        let nearby = turns.filter {
-            $0.end >= segment.start - nearbyTurnDistance && $0.start <= segment.end + nearbyTurnDistance
-        }
+        // Only turns near the segment can matter. They're in order of their starts.
+        let nearby = turns.prefix { $0.start <= segment.end + nearbyTurnDistance }
+            .filter { $0.end >= segment.start - nearbyTurnDistance }
         guard tokens.count > 1 else {
             return [(segment, speaker(from: segment.start, to: segment.end, among: nearby, all: turns), true)]
         }

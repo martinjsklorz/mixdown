@@ -20,6 +20,12 @@ enum TextTokens {
     /// without spaces. Punctuation stays with the word before it, an opening quote or bracket
     /// with the word after it.
     static func tokens(in text: String) -> [Token] {
+        if text.isPlainLatin {
+            // Split at whitespace only: a space, or from a tab to a carriage return.
+            return text.utf8.split { $0 == 0x20 || (0x09...0x0D).contains($0) }.enumerated().map { index, word in
+                Token(text: Substring(word), spaceBefore: index > 0, weight: 1)
+            }
+        }
         var tokens: [Token] = []
         for chunk in text.split(whereSeparator: \.isWhitespace) {
             let spaceBefore = !tokens.isEmpty

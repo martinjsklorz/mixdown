@@ -177,7 +177,9 @@ public final class NoteChat {
 
         if parsed.asksForCount {
             // Reads every note in the folder the first time.
-            let counted = await Task.detached(priority: .userInitiated) { notes.filter(parsed.counts) }.value
+            let counted = await Task.detached(priority: .userInitiated) {
+                zip(notes, notes.concurrentMap(parsed.counts)).filter(\.1).map(\.0)
+            }.value
             updateMessage(messageID) { message in
                 message.text = parsed.countAnswer(for: counted)
                 message.sources = counted.prefix(Self.maxCountedSources).enumerated().map { offset, note in

@@ -58,9 +58,9 @@ struct NoteListView<Footer: View>: View {
                                 }
                                 .padding(.vertical, 1)
                                 .offset(y: group == .pinned ? 0 : foldSlide)
-                        case .note(let note, let dateFormat) where note.isPinned:
+                        case .note(let note, _, let dateFormat) where note.isPinned:
                             pinnedNoteButton(note, dateFormat: dateFormat)
-                        case .note(let note, let dateFormat):
+                        case .note(let note, _, let dateFormat):
                             noteButton(note, dateFormat: dateFormat)
                                 .padding(.vertical, 1)
                                 .offset(y: foldSlide)
@@ -97,8 +97,15 @@ struct NoteListView<Footer: View>: View {
     /// away.
     private var rows: [Row] {
         sections.flatMap { section -> [Row] in
-            [.header(section.group)]
-                + section.notes.map { .note($0, dateFormat: section.group.rowDateFormat(for: $0)) }
+            // Made once for all of a date's notes: this runs as the list scrolls.
+            let dateFormat: Date.FormatStyle? =
+                if case .date(let group) = section.group { group.rowDateFormat } else { nil }
+            return [.header(section.group)]
+                + section.notes.map { note in
+                    // Pinned notes show it as they would in their date's section.
+                    let format = dateFormat ?? NoteDateGroup(date: note.createdAt).rowDateFormat
+                    return .note(note, group: section.group, dateFormat: format)
+                }
         }
     }
 
@@ -197,8 +204,8 @@ struct NoteListView<Footer: View>: View {
         // drawn under the rest, come before their header, whose sticky copy would then cover it
         // 1pt higher than it sits.
         let visibleIDs = Set(visibleRows)
-        let shownRows = rows.filter { visibleIDs.contains($0.id) && !isFolded($0) }
-        guard let top = shownRows.first, top.id != .header(top.group) || headerOffsets[top.group, default: 0] < 0
+        guard let top = rows.first(where: { visibleIDs.contains($0.id) && !isFolded($0) }),
+            top.id != .header(top.group) || headerOffsets[top.group, default: 0] < 0
         else { return nil }
         let groups = sections.map(\.group)
         let next = zip(groups, groups.dropFirst()).first { $0.0 == top.group }?.1
@@ -272,7 +279,8 @@ struct NoteListView<Footer: View>: View {
 /// A line of the sidebar list: a section's header or one of its notes.
 private enum Row: Identifiable {
     case header(NoteSection.Group)
-    case note(NoteDocument, dateFormat: Date.FormatStyle)
+    /// `group` is the section it's listed in.
+    case note(NoteDocument, group: NoteSection.Group, dateFormat: Date.FormatStyle)
 
     enum ID: Hashable {
         case header(NoteSection.Group)
@@ -282,12 +290,12 @@ private enum Row: Identifiable {
     var id: ID {
         switch self {
         case .header(let group): .header(group)
-        case .note(let note, _): .note(note.id)
+        case .note(let note, _, _): .note(note.id)
         }
     }
 
     var noteID: NoteDocument.ID? {
-        guard case .note(let note, _) = self else { return nil }
+        guard case .note(let note, _, _) = self else { return nil }
         return note.id
     }
 
@@ -295,7 +303,7 @@ private enum Row: Identifiable {
     var group: NoteSection.Group {
         switch self {
         case .header(let group): group
-        case .note(let note, _): note.isPinned ? .pinned : .date(NoteDateGroup(date: note.createdAt))
+        case .note(_, let group, _): group
         }
     }
 }
@@ -322,15 +330,6 @@ extension NoteSection.Group {
         switch self {
         case .pinned: "Pinned"
         case .date(let group): group.title
-        }
-    }
-
-    /// How the rows show when `note` was recorded. Pinned notes show it as they would in their
-    /// date's section.
-    fileprivate func rowDateFormat(for note: NoteDocument) -> Date.FormatStyle {
-        switch self {
-        case .pinned: NoteDateGroup(date: note.createdAt).rowDateFormat
-        case .date(let group): group.rowDateFormat
         }
     }
 }

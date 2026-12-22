@@ -8,27 +8,52 @@ enum Frontmatter {
     /// `yamlScalar(_:)` or `yamlSequence(_:)`. Of a key written twice, the first is read, the one
     /// `fieldLines(_:in:end:)` finds to change.
     static func split(_ contents: String) -> (fields: [String: String], body: String) {
-        let lines = normalizedLines(contents)
-        guard let end = Self.end(of: lines) else { return ([:], lines.joined(separator: "\n")) }
+        let text = normalized(contents)
+        // Only as far as the frontmatter goes: the body can be long.
+        var lines: [String] = []
+        var bodyStart: String.Index?
+        text.forEachLine { line in
+            let trimmed = line.trimmingSpaces
+            if lines.isEmpty, trimmed != "---" { return false }
+            if !lines.isEmpty, isEnd(trimmed) {
+                // After the line's `\n`, unless it's the last one.
+                bodyStart = line.endIndex < text.endIndex ? text.utf8.index(after: line.endIndex) : text.endIndex
+                return false
+            }
+            lines.append(String(line))
+            return true
+        }
+        guard let bodyStart else { return ([:], text) }
 
         var fields: [String: String] = [:]
-        for index in 1..<end {
+        for index in lines.indices.dropFirst() {
             guard let key = Self.key(of: lines[index]), fields[key] == nil else { continue }
-            fields[key] = value(of: lines[index..<fieldEnd(after: index, in: lines, end: end)])
+            fields[key] = value(of: lines[index..<fieldEnd(after: index, in: lines, end: lines.endIndex)])
         }
-        return (fields, lines[(end + 1)...].joined(separator: "\n"))
+        return (fields, String(text[bodyStart...]))
     }
 
     /// `contents` with `\n` line endings and without a byte order mark.
     static func normalized(_ contents: String) -> String {
-        var text = contents.replacingOccurrences(of: "\r\n", with: "\n")
-        if text.hasPrefix("\u{FEFF}") { text.removeFirst() }
+        var text = withoutCarriageReturns(contents)
+        if text.utf8.first == 0xEF, text.hasPrefix("\u{FEFF}") { text.removeFirst() }
         return text
+    }
+
+    /// `text` with `\n` line endings.
+    static func withoutCarriageReturns(_ text: String) -> String {
+        // Few have any, and looking takes a fraction of the time replacing does.
+        text.hasCarriageReturn ? text.replacingOccurrences(of: "\r\n", with: "\n") : text
     }
 
     /// `contents`' lines after `normalized(_:)`.
     static func normalizedLines(_ contents: String) -> [String] {
-        normalized(contents).split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var lines: [String] = []
+        normalized(contents).forEachLine {
+            lines.append(String($0))
+            return true
+        }
+        return lines
     }
 
     /// The lines of the top-level `key` field in the frontmatter closed at `end`, including the
@@ -86,12 +111,14 @@ enum Frontmatter {
     }
 
     /// The index of the line closing the frontmatter, if `lines` start with frontmatter.
-    static func end<Line: StringProtocol>(of lines: [Line]) -> Int? {
-        guard lines.first?.trimmingCharacters(in: .whitespaces) == "---" else { return nil }
-        return lines.dropFirst().firstIndex {
-            let line = $0.trimmingCharacters(in: .whitespaces)
-            return line == "---" || line == "..."
-        }
+    static func end(of lines: [String]) -> Int? {
+        guard lines.first?[...].trimmingSpaces == "---" else { return nil }
+        return lines.dropFirst().firstIndex { isEnd($0[...].trimmingSpaces) }
+    }
+
+    /// Whether `trimmed`, a line without the whitespace around it, closes the frontmatter.
+    private static func isEnd(_ trimmed: Substring) -> Bool {
+        trimmed == "---" || trimmed == "..."
     }
 
     /// The key of a top-level `key: value` frontmatter line.
@@ -238,6 +265,7 @@ enum Frontmatter {
 
     /// An ISO 8601 date-time, with or without fractional seconds, or a plain `yyyy-MM-dd` date.
     static func date(fromYAML value: String) -> Date? {
+        if let date = internetDateTime(value) { return date }
         let formatter = ISO8601DateFormatter()
         // Only matters for date-only values: midnight local time, not UTC.
         formatter.timeZone = .current
@@ -251,5 +279,41 @@ enum Frontmatter {
             if let date = formatter.date(from: value) { return date }
         }
         return nil
+    }
+
+    /// `value` read as `2026-10-15T08:14:28` with `Z` or an offset like `+02:00`, the way
+    /// `MarkdownNoteRenderer` writes dates; `nil` for anything else. Setting up a formatter for
+    /// each note takes longer than reading the rest of it.
+    private static func internetDateTime(_ value: String) -> Date? {
+        let bytes = Array(value.utf8)
+        guard bytes.count == 20 || bytes.count == 25 else { return nil }
+        /// The two-digit number at `index`, or `nil` if it isn't one up to `maximum`.
+        func number(at index: Int, upTo maximum: Int) -> Int? {
+            let digits = [bytes[index], bytes[index + 1]].map { Int($0) - 0x30 }
+            guard digits.allSatisfy((0...9).contains), digits[0] * 10 + digits[1] <= maximum else { return nil }
+            return digits[0] * 10 + digits[1]
+        }
+        let isPunctuated = zip([4, 7, 10, 13, 16], "--T::".utf8).allSatisfy { bytes[$0] == $1 }
+        guard isPunctuated, let century = number(at: 0, upTo: 99), let yearOfCentury = number(at: 2, upTo: 99),
+            let month = number(at: 5, upTo: 12), let day = number(at: 8, upTo: 31),
+            let hour = number(at: 11, upTo: 23), let minute = number(at: 14, upTo: 59),
+            let second = number(at: 17, upTo: 59), century >= 19, month > 0, day > 0
+        else { return nil }
+        let isLeapYear = yearOfCentury % 4 == 0 && (yearOfCentury != 0 || century % 4 == 0)
+        guard day <= [31, isLeapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1] else { return nil }
+        var offset = 0
+        if bytes.count == 25 {
+            guard bytes[19] == UInt8(ascii: "+") || bytes[19] == UInt8(ascii: "-"), bytes[22] == UInt8(ascii: ":"),
+                let hours = number(at: 20, upTo: 14), let minutes = number(at: 23, upTo: 59)
+            else { return nil }
+            offset = (hours * 60 + minutes) * (bytes[19] == UInt8(ascii: "+") ? 60 : -60)
+        } else if bytes[19] != UInt8(ascii: "Z") {
+            return nil
+        }
+        // Days since 1970, in years that start in March, so a leap day comes last.
+        let year = century * 100 + yearOfCentury - (month <= 2 ? 1 : 0)
+        let dayOfYear = (153 * ((month + 9) % 12) + 2) / 5 + day - 1
+        let days = year * 365 + year / 4 - year / 100 + year / 400 + dayOfYear - 719_468
+        return Date(timeIntervalSince1970: TimeInterval(((days * 24 + hour) * 60 + minute) * 60 + second - offset))
     }
 }

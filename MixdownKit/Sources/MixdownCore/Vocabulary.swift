@@ -161,6 +161,8 @@ public struct Vocabulary: Sendable, Equatable, Codable {
         /// Terms by `key(_:)` of what they sound like, as `escape` made them.
         private let terms: [String: String]
         private let regex: NSRegularExpression?
+        /// Tells most text that has nothing to replace without the slow `regex`.
+        private let prefilter: VocabularyPrefilter
 
         /// - Parameter escape: Applied to what the entries sound like and to their terms, for
         ///   text in which some characters are escaped, like Markdown.
@@ -176,6 +178,7 @@ public struct Vocabulary: Sendable, Equatable, Codable {
                 }
             }
             self.terms = terms
+            self.prefilter = VocabularyPrefilter(terms.keys)
 
             // Terms are matched too, and left as they are, so a term that contains what an entry
             // sounds like isn't expanded again: "New York" for "york" stays "New York", and
@@ -207,6 +210,7 @@ public struct Vocabulary: Sendable, Equatable, Codable {
         /// `text` with what entries sound like replaced, and `replaceRest` applied to each stretch
         /// of text between those replacements.
         func replace(in text: String, replacingRest replaceRest: (String) -> String) -> String {
+            guard regex != nil, prefilter.mayMatch(in: text) else { return replaceRest(text) }
             let string = text as NSString
             var result = ""
             var location = 0
@@ -225,8 +229,7 @@ public struct Vocabulary: Sendable, Equatable, Codable {
 
         /// `text` with runs of whitespace as one space and case folded, for comparing.
         static func key(_ text: String) -> String {
-            text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-                .folding(options: [.caseInsensitive], locale: nil)
+            text.split(whereSeparator: \.isWhitespace).joined(separator: " ").caseFolded
         }
     }
 }

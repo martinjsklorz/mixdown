@@ -33,7 +33,7 @@ extension NoteDocument {
 
         var renamedHeading = false
         for index in linesOutsideCode(lines, from: bodyStart) {
-            guard let (level, text) = Parser.atxHeading(lines[index].trimmingCharacters(in: .whitespaces)),
+            guard let (level, text) = Parser.atxHeading(lines[index][...].trimmingSpaces),
                 level == 1, MarkdownBlock.plainText(text) == currentTitle
             else { continue }
             lines[index] = "# \(MarkdownNoteRenderer.headingText(title))"
@@ -114,7 +114,7 @@ extension NoteDocument {
         )
         for index in linesOutsideCode(lines, from: bodyStart) {
             var line = lines[index]
-            if Parser.atxHeading(line.trimmingCharacters(in: .whitespaces)) != nil { continue }
+            if Parser.atxHeading(line[...].trimmingSpaces) != nil { continue }
             if isDistinctive, let elsewhere {
                 lines[index] = elsewhere.stringByReplacingMatches(
                     in: line,
@@ -195,8 +195,8 @@ extension NoteDocument {
             bodyStart = (Frontmatter.end(of: lines) ?? 0) + 1
         }
 
-        for index in linesOutsideCode(lines, from: bodyStart) {
-            if let (level, _) = Parser.atxHeading(lines[index].trimmingCharacters(in: .whitespaces)), level > 1 {
+        for index in linesOutsideCode(lines, from: bodyStart) where !lines[index].isEmpty {
+            if let (level, _) = Parser.atxHeading(lines[index][...].trimmingSpaces), level > 1 {
                 continue
             }
             let line = correction.markdown.replace(in: lines[index])
@@ -221,10 +221,10 @@ extension NoteDocument {
         var fence: Substring?
         for index in lines.indices.dropFirst(start) {
             if let open = fence {
-                if Parser.isClosingFence(lines[index], for: open) { fence = nil }
+                if Parser.isClosingFence(lines[index][...], for: open) { fence = nil }
                 continue
             }
-            if let (open, _) = Parser.openingFence(lines[index].trimmingCharacters(in: .whitespaces)) {
+            if let (open, _) = Parser.openingFence(lines[index][...].trimmingSpaces) {
                 fence = open
             } else {
                 indices.append(index)

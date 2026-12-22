@@ -55,11 +55,11 @@ public struct NoteDocument: Sendable, Equatable, Identifiable {
     public init(url: URL, contents: String, fileDate: Date) {
         let (fields, body) = Frontmatter.split(contents)
         let scalars = fields.mapValues(Frontmatter.yamlScalar)
-        let blocks = MarkdownBlock.parse(body)
+        let (title, snippet) = Self.titleAndSnippet(fields: scalars, body: body, url: url)
 
         self.url = url
         self.body = body
-        self.title = Self.title(fields: scalars, blocks: blocks, url: url)
+        self.title = title
         self.createdAt = scalars["created"].flatMap(Frontmatter.date(fromYAML:)) ?? fileDate
         // `nan` fails the range check too.
         self.duration = scalars["duration"].flatMap(TimeInterval.init).flatMap {
@@ -73,7 +73,7 @@ public struct NoteDocument: Sendable, Equatable, Identifiable {
         self.isPinned = scalars["pinned"]?.lowercased() == "true"
         self.speakers = (fields["speakers"].flatMap(Frontmatter.yamlSequence) ?? []).filter { !$0.isEmpty }
         self.talkTimeline = Self.talkTimeline(fields: fields)
-        self.snippet = Self.snippet(from: blocks)
+        self.snippet = snippet
         self.isCall =
             scalars["call"]?.lowercased() == "true" || trigger == .automatic
             || template == SummaryTemplate.clientCall.id
@@ -136,25 +136,24 @@ public struct NoteDocument: Sendable, Equatable, Identifiable {
         )
     }
 
-    private static func title(fields: [String: String], blocks: [MarkdownBlock], url: URL) -> String {
-        if let title = fields["title"]?.trimmingCharacters(in: .whitespaces), !title.isEmpty { return title }
-        let heading = blocks.lazy.compactMap { block -> String? in
-            guard case .heading(1, let text) = block else { return nil }
-            return MarkdownBlock.plainText(text)
-        }.first(where: { !$0.isEmpty })
-        return heading ?? url.deletingPathExtension().lastPathComponent
-    }
-
-    private static func snippet(from blocks: [MarkdownBlock]) -> String {
-        let text = blocks.lazy.compactMap { block -> String? in
+    /// The title, from the frontmatter's `fields`, else the first `#` heading, else the file name,
+    /// and the snippet. Only reads `body` as far as it takes to find them.
+    private static func titleAndSnippet(fields: [String: String], body: String, url: URL) -> (String, String) {
+        var title = fields["title"]?.trimmingCharacters(in: .whitespaces) ?? ""
+        var snippet = ""
+        MarkdownBlock.forEach(in: body) { block in
             switch block {
+            case .heading(1, let text):
+                if title.isEmpty { title = MarkdownBlock.plainText(text) }
             case .paragraph(let text), .listItem(_, _, let text), .quote(let text):
-                MarkdownBlock.plainText(text)
+                if snippet.isEmpty { snippet = MarkdownBlock.plainText(text) }
             case .heading, .code, .rule:
-                nil
+                break
             }
-        }.first(where: { !$0.isEmpty })
-        return String((text ?? "").prefix(maxSnippetLength))
+            return title.isEmpty || snippet.isEmpty
+        }
+        if title.isEmpty { title = url.deletingPathExtension().lastPathComponent }
+        return (title, String(snippet.prefix(maxSnippetLength)))
     }
 
     // MARK: - Transcript

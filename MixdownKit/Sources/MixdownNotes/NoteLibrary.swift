@@ -11,23 +11,16 @@ public enum NoteLibrary {
     /// `cache` last saw them, and updates `cache`.
     public static func loadNotes(in directory: URL, cache: inout Cache) throws -> [NoteDocument] {
         var entries: [URL: Cache.Entry] = [:]
+        var changedFiles: [NoteFile] = []
         for file in try noteFiles(in: directory) {
-            let stamp = Cache.Stamp(file.values)
-            if let entry = cache.entries[file.url], entry.stamp == stamp {
+            if let entry = cache.entries[file.url], entry.stamp == file.stamp {
                 entries[file.url] = entry
-                continue
+            } else {
+                changedFiles.append(file)
             }
-            guard let data = try? Data(contentsOf: file.url) else { continue }
-            var note = NoteDocument(
-                url: file.url,
-                contents: String(decoding: data, as: UTF8.self),
-                fileDate: file.values.creationDate ?? file.values.contentModificationDate ?? .distantPast
-            )
-            note.folder = file.folder
-            // Worked out here, off the main thread, and kept with the note.
-            _ = NoteSearchIndex.fingerprint(of: note)
-            entries[file.url] = Cache.Entry(stamp: stamp, note: note)
         }
+        // At launch that's every note, so on all cores.
+        for entry in changedFiles.concurrentMap(read).compactMap(\.self) { entries[entry.note.url] = entry }
         cache.entries = entries
 
         // The file name breaks ties so the order is stable between reloads.
@@ -36,18 +29,41 @@ public enum NoteLibrary {
         }
     }
 
+    /// The note in `file`, with its fingerprint worked out; `nil` if it can't be read.
+    @Sendable
+    private static func read(_ file: NoteFile) -> Cache.Entry? {
+        guard let data = try? Data(contentsOf: file.url) else { return nil }
+        var note = NoteDocument(
+            url: file.url,
+            contents: String(decoding: data, as: UTF8.self),
+            fileDate: file.creationDate ?? file.stamp.modificationDate ?? .distantPast
+        )
+        note.folder = file.folder
+        // Worked out here, off the main thread, and kept with the note.
+        _ = NoteSearchIndex.fingerprint(of: note)
+        return Cache.Entry(stamp: file.stamp, note: note)
+    }
+
+    /// A file `loadNotes(in:cache:)` reads as a note.
+    struct NoteFile: Sendable {
+        var url: URL
+        /// The subfolder it's in, as `NoteDocument.folder` has it.
+        var folder: String?
+        var creationDate: Date?
+        var stamp: Cache.Stamp
+    }
+
     /// The resource values `noteFiles(in:)` reads of each file.
     private static let fileKeys: Set<URLResourceKey> = [
         .isRegularFileKey, .isDirectoryKey, .isPackageKey, .creationDateKey, .contentModificationDateKey,
         .fileSizeKey,
     ]
 
-    /// The files `loadNotes(in:cache:)` reads as notes, in no particular order, each with the
-    /// subfolder it's in, as `NoteDocument.folder` has it, and its `fileKeys`. A folder that
+    /// The files `loadNotes(in:cache:)` reads as notes, in no particular order. A folder that
     /// doesn't exist yet has none. Throws only if `directory` itself can't be read.
-    static func noteFiles(in directory: URL) throws -> [(url: URL, folder: String?, values: URLResourceValues)] {
+    static func noteFiles(in directory: URL) throws -> [NoteFile] {
         let fileManager = FileManager.default
-        var files: [(url: URL, folder: String?, values: URLResourceValues)] = []
+        var files: [NoteFile] = []
         guard fileManager.fileExists(atPath: directory.path(percentEncoded: false)) else { return files }
         // Folders still to read, with their paths relative to `directory`.
         var folders: [(url: URL, path: String?)] = [(directory, nil)]
@@ -73,7 +89,14 @@ public enum NoteLibrary {
                     continue
                 }
                 guard isNote(url), values.isRegularFile == true else { continue }
-                files.append((url, folder.path, values))
+                files.append(
+                    NoteFile(
+                        url: url,
+                        folder: folder.path,
+                        creationDate: values.creationDate,
+                        stamp: Cache.Stamp(values)
+                    )
+                )
             }
         }
         return files
@@ -87,21 +110,36 @@ public enum NoteLibrary {
     /// Looking through long transcripts takes a while, so it's meant to run off the main thread,
     /// and throws `CancellationError` as soon as it's cancelled.
     public static func search(_ notes: [NoteDocument], for query: String) throws -> [NoteDocument.ID: String] {
-        let terms = searchTerms(in: query)
+        let terms = searchTerms(in: query).map { NoteTextMatcher($0) }
         guard !terms.isEmpty else { return [:] }
         var matches: [NoteDocument.ID: String] = [:]
-        for note in notes {
+        // In batches, to notice being cancelled between them.
+        for start in stride(from: 0, to: notes.count, by: searchBatchSize) {
             try Task.checkCancellation()
-            let lines = NoteSearchIndex.lines(of: note)
-            let inBody = terms.filter { term in lines.contains { $0.text.localizedStandardContains(term) } }
-            let matchesAll = terms.allSatisfy { term in
-                inBody.contains(term) || note.title.localizedStandardContains(term)
-                    || note.folder?.localizedStandardContains(term) == true
+            let batch = Array(notes[start..<min(start + searchBatchSize, notes.count)])
+            for (note, match) in zip(batch, batch.concurrentMap { match(for: terms, in: $0) }) {
+                matches[note.id] = match
             }
-            guard matchesAll else { continue }
-            matches[note.id] = inBody.isEmpty ? "" : excerpt(of: note, terms: inBody)
         }
         return matches
+    }
+
+    private static let searchBatchSize = 64
+
+    /// The line of `note` that matches `terms` best, like `search(_:for:)` gives it; `nil` unless
+    /// the note has all of them.
+    private static func match(for terms: [NoteTextMatcher], in note: NoteDocument) -> String? {
+        let lines = NoteSearchIndex.lines(of: note)
+        var inBody: [NoteTextMatcher] = []
+        let matchesAll = terms.allSatisfy { term in
+            if lines.contains(where: { term.matches($0.text) }) {
+                inBody.append(term)
+                return true
+            }
+            return term.matches(note.title) || note.folder.map(term.matches) == true
+        }
+        guard matchesAll else { return nil }
+        return inBody.isEmpty ? "" : excerpt(of: note, terms: inBody)
     }
 
     /// What `search(_:for:)` looks for in `query`: each word, and text in double quotes as it is.
@@ -129,15 +167,15 @@ public enum NoteLibrary {
     /// The line of `note`'s text, as `NoteSearchIndex.lines(of:)` has it, with the most of `terms`,
     /// the first of them if several tie. Starts a little before the first term it has, with an
     /// ellipsis, if that's far into the line. `""` if no line has any.
-    static func excerpt(of note: NoteDocument, terms: [String]) -> String {
+    static func excerpt(of note: NoteDocument, terms: [NoteTextMatcher]) -> String {
         var best: (line: String, count: Int)?
         for line in NoteSearchIndex.lines(of: note) {
-            let count = terms.count { line.text.localizedStandardContains($0) }
+            let count = terms.count { $0.matches(line.text) }
             if count > best?.count ?? 0 { best = (line.text, count) }
             if count == terms.count { break }
         }
         guard let line = best?.line else { return "" }
-        let first = terms.compactMap { line.localizedStandardRange(of: $0)?.lowerBound }.min()
+        let first = terms.compactMap { line.localizedStandardRange(of: $0.term)?.lowerBound }.min()
         guard let first, line.distance(from: line.startIndex, to: first) > excerptLeadLength else { return line }
         var start = line.index(first, offsetBy: -excerptLeadLength)
         // From the start of a word.

@@ -111,7 +111,7 @@ public struct NoteQuestion: Sendable, Equatable {
     static func terms(of note: NoteDocument) -> Set<String> {
         note.derived.value(\.terms) {
             let lines = NoteSearchIndex.lines(of: note).map(\.text).filter { $0 != markedMoment }
-            return Set(([note.title] + lines).flatMap { NoteChatText.words(in: $0) }.map(NoteChatText.term))
+            return Set(([note.title] + lines).flatMap(NoteChatText.allTerms))
         }
     }
 

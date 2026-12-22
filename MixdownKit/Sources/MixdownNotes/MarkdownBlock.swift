@@ -15,15 +15,28 @@ public enum MarkdownBlock: Sendable, Equatable {
     case rule
 
     public static func parse(_ markdown: String) -> [MarkdownBlock] {
-        var parser = Parser()
-        // `\r\n` is a single `Character`, so it has to go before splitting on `\n`.
-        for line in markdown.replacingOccurrences(of: "\r\n", with: "\n").split(
-            separator: "\n",
-            omittingEmptySubsequences: false
-        ) {
-            parser.consume(String(line))
+        var blocks: [MarkdownBlock] = []
+        forEach(in: markdown) {
+            blocks.append($0)
+            return true
         }
-        return parser.finish()
+        return blocks
+    }
+
+    /// Calls `body` with each block of `markdown`, in order, until it returns `false`. Only reads
+    /// as far as that, so finding something near the start of a long note is quick.
+    static func forEach(in markdown: String, _ body: (MarkdownBlock) -> Bool) {
+        var parser = Parser()
+        var isStopped = false
+        // `\r\n` is a single `Character`, so it has to go before splitting on `\n`.
+        Frontmatter.withoutCarriageReturns(markdown).forEachLine { line in
+            parser.consume(line)
+            isStopped = !parser.takeBlocks().allSatisfy(body)
+            return !isStopped
+        }
+        guard !isStopped else { return }
+        parser.close()
+        _ = parser.takeBlocks().allSatisfy(body)
     }
 
     /// Inline Markdown as an attributed string, keeping line breaks. Falls back to the raw text.
@@ -37,7 +50,60 @@ public enum MarkdownBlock: Sendable, Equatable {
 
     /// Inline Markdown reduced to plain text on a single line.
     public static func plainText(_ markdown: String) -> String {
-        String(inline(markdown).characters).collapsingWhitespace
+        (unformattedText(markdown) ?? String(inline(markdown).characters)).collapsingWhitespace
+    }
+
+    /// What `inline(_:)` makes of `markdown` if that takes no Markdown parser to tell: text with
+    /// none of the characters that start inline Markdown, optionally after a transcript line's
+    /// `**[00:01:02] Speaker:** `. That's most lines of a note, and the parser is slow enough that
+    /// reading a folder of long transcripts with it takes minutes. `nil` for anything else.
+    static func unformattedText(_ markdown: String) -> String? {
+        var markdown = markdown
+        return markdown.withUTF8 { bytes -> String? in
+            guard let first = bytes.first else { return "" }
+            guard first == UInt8(ascii: "*") else {
+                // Not a number or symbol, which might start a block.
+                guard isLetter(first) || first == UInt8(ascii: "\"") || first == UInt8(ascii: "("),
+                    bytes.allSatisfy(isUnformatted)
+                else { return nil }
+                return String(decoding: bytes, as: UTF8.self)
+            }
+            // The label: `**[`, the time, `]`, maybe a speaker, `**`, then a space or nothing.
+            guard bytes.count > 4, bytes[1] == UInt8(ascii: "*"), bytes[2] == UInt8(ascii: "["),
+                let bracket = bytes[3...].firstIndex(where: { !(0x30...0x3A).contains($0) }),
+                bytes[bracket] == UInt8(ascii: "]"),
+                let end = bytes[(bracket + 1)...].firstIndex(where: { !isUnformatted($0) }),
+                end + 1 < bytes.count, bytes[end] == UInt8(ascii: "*"), bytes[end + 1] == UInt8(ascii: "*"),
+                // After a space, `**` doesn't close.
+                (0x21...0x7E).contains(bytes[end - 1]),
+                end + 2 == bytes.count || bytes[end + 2] == 0x20,
+                bytes[(end + 2)...].allSatisfy(isUnformatted)
+            else { return nil }
+            return String(decoding: bytes[2..<end], as: UTF8.self)
+                + String(decoding: bytes[(end + 2)...], as: UTF8.self)
+        }
+    }
+
+    /// Whether `byte` is part of text that's no Markdown: not one of the characters that can start
+    /// inline Markdown, an entity or a table, nor a control character.
+    private static func isUnformatted(_ byte: UInt8) -> Bool {
+        switch byte {
+        case ..<0x20, 0x7F: false
+        case UInt8(ascii: "\\"), UInt8(ascii: "`"), UInt8(ascii: "*"), UInt8(ascii: "_"), UInt8(ascii: "["),
+            UInt8(ascii: "]"), UInt8(ascii: "<"), UInt8(ascii: ">"), UInt8(ascii: "&"), UInt8(ascii: "~"),
+            UInt8(ascii: "^"), UInt8(ascii: "|"):
+            false
+        default: true
+        }
+    }
+
+    /// Whether `byte` starts a letter: an ASCII one, or an accented Latin, Cyrillic or Chinese one.
+    static func isLetter(_ byte: UInt8) -> Bool {
+        switch byte {
+        case UInt8(ascii: "a")...UInt8(ascii: "z"), UInt8(ascii: "A")...UInt8(ascii: "Z"): true
+        case 0xC3, 0xD0, 0xD1, 0xE4...0xE9: true
+        default: false
+        }
     }
 }
 
@@ -47,80 +113,103 @@ public enum MarkdownBlock: Sendable, Equatable {
 /// always ends the current block. Its line classification is internal so renaming can find a
 /// note's title heading.
 struct Parser {
+    /// Text is kept with its line breaks.
     private enum OpenBlock {
-        case paragraph([String])
-        case listItem(number: Int?, depth: Int, lines: [String])
-        case quote([String])
+        case paragraph(String)
+        case listItem(number: Int?, depth: Int, text: String)
+        case quote(String)
         case code(fence: Substring, language: String?, lines: [String])
     }
 
+    /// The blocks closed since the last `takeBlocks()`.
     private var blocks: [MarkdownBlock] = []
     /// The block following lines may be added to.
     private var open: OpenBlock?
     /// Indents of the enclosing list items, outermost first. Determines an item's depth.
     private var listIndents: [Int] = []
 
-    mutating func consume(_ line: String) {
+    /// Reads the next line.
+    mutating func consume(_ line: Substring) {
         if case .code(let fence, let language, var lines) = open {
             if Self.isClosingFence(line, for: fence) {
                 close()
             } else {
-                lines.append(line)
+                // Let go of first, so adding to it doesn't copy it.
+                open = nil
+                lines.append(String(line))
                 open = .code(fence: fence, language: language, lines: lines)
             }
             return
         }
 
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
-        if trimmed.isEmpty {
+        let trimmedLine = line.trimmingSpaces
+        if trimmedLine.isEmpty {
             close()
             return
         }
+        if Self.isPlainText(trimmedLine) {
+            addText(String(trimmedLine))
+            return
+        }
 
-        if let (fence, language) = Self.openingFence(trimmed) {
+        let trimmed = String(trimmedLine)
+        if let (fence, language) = Self.openingFence(trimmedLine) {
             start(.code(fence: fence, language: language, lines: []))
-        } else if let (level, text) = Self.atxHeading(trimmed) {
+        } else if let (level, text) = Self.atxHeading(trimmedLine) {
             start(nil)
             blocks.append(.heading(level: level, text: text))
-        } else if case .paragraph(let lines) = open, let level = Self.setextLevel(trimmed) {
+        } else if case .paragraph(let text) = open, let level = Self.setextLevel(trimmed) {
             open = nil
-            blocks.append(.heading(level: level, text: lines.joined(separator: "\n")))
+            blocks.append(.heading(level: level, text: text))
         } else if Self.isRule(trimmed) {
             start(nil)
             blocks.append(.rule)
         } else if let (indent, number, text) = Self.listItem(line) {
             close()
-            open = .listItem(number: number, depth: depth(forIndent: indent), lines: [text])
+            open = .listItem(number: number, depth: depth(forIndent: indent), text: text)
         } else if trimmed.hasPrefix(">") {
             var content = trimmed.dropFirst()
             if content.first == " " { content = content.dropFirst() }
-            if case .quote(var lines) = open {
-                lines.append(String(content))
-                open = .quote(lines)
+            if case .quote(let text) = open {
+                open = .quote(text + "\n" + content)
             } else {
-                start(.quote([String(content)]))
+                start(.quote(String(content)))
             }
         } else {
-            // Plain text continues the open block (CommonMark's "lazy continuation").
-            switch open {
-            case .paragraph(var lines):
-                lines.append(trimmed)
-                open = .paragraph(lines)
-            case .listItem(let number, let depth, var lines):
-                lines.append(trimmed)
-                open = .listItem(number: number, depth: depth, lines: lines)
-            case .quote(var lines):
-                lines.append(trimmed)
-                open = .quote(lines)
-            case .code, nil:
-                start(.paragraph([trimmed]))
-            }
+            addText(trimmed)
         }
     }
 
-    mutating func finish() -> [MarkdownBlock] {
-        close()
+    /// The blocks read since the last call. The one following lines may still be added to isn't
+    /// one of them until `close()`.
+    mutating func takeBlocks() -> [MarkdownBlock] {
+        guard !blocks.isEmpty else { return [] }
+        defer { blocks.removeAll(keepingCapacity: true) }
         return blocks
+    }
+
+    /// Adds a line of plain text, which continues the open block (CommonMark's "lazy
+    /// continuation") or starts a paragraph.
+    private mutating func addText(_ line: String) {
+        let block = open
+        // Let go of, so adding to its text doesn't copy it.
+        open = nil
+        switch consume block {
+        case .paragraph(var text):
+            text.append("\n")
+            text.append(line)
+            open = .paragraph(text)
+        case .listItem(let number, let depth, var text):
+            text.append("\n")
+            text.append(line)
+            open = .listItem(number: number, depth: depth, text: text)
+        case .quote(var text):
+            text.append("\n")
+            text.append(line)
+            open = .quote(text)
+        case .code, nil:
+            start(.paragraph(line))
+        }
     }
 
     /// Closes the open block and any list, then opens `block`.
@@ -130,14 +219,15 @@ struct Parser {
         open = block
     }
 
-    private mutating func close() {
+    /// Ends the open block, if there is one.
+    mutating func close() {
         switch open {
-        case .paragraph(let lines):
-            blocks.append(.paragraph(lines.joined(separator: "\n")))
-        case .listItem(let number, let depth, let lines):
-            blocks.append(.listItem(number: number, depth: depth, text: lines.joined(separator: "\n")))
-        case .quote(let lines):
-            blocks.append(.quote(lines.joined(separator: "\n")))
+        case .paragraph(let text):
+            blocks.append(.paragraph(text))
+        case .listItem(let number, let depth, let text):
+            blocks.append(.listItem(number: number, depth: depth, text: text))
+        case .quote(let text):
+            blocks.append(.quote(text))
         case .code(_, let language, let lines):
             blocks.append(.code(language: language, text: lines.joined(separator: "\n")))
         case nil:
@@ -156,8 +246,26 @@ struct Parser {
 
     // MARK: Line classification
 
+    /// Whether `trimmed`, a line without the whitespace around it, is surely text, judged by how it
+    /// starts: with a letter, a bracket or a quote, or with `**` and more text, like a transcript
+    /// line. Most lines are, and needn't be checked for being anything else.
+    private static func isPlainText(_ trimmed: Substring) -> Bool {
+        var bytes = trimmed.utf8.makeIterator()
+        guard let first = bytes.next() else { return false }
+        switch first {
+        case UInt8(ascii: "["), UInt8(ascii: "("), UInt8(ascii: "\""), UInt8(ascii: "'"), UInt8(ascii: "|"):
+            return true
+        case UInt8(ascii: "*"):
+            guard bytes.next() == first, let third = bytes.next() else { return false }
+            return (0x21...0x7E).contains(third) && third != first
+        default:
+            return MarkdownBlock.isLetter(first)
+        }
+    }
+
     /// `## Title ##` → (2, "Title"). A `#` must be followed by a space, so `#tag` is not a heading.
-    static func atxHeading(_ trimmed: String) -> (Int, String)? {
+    static func atxHeading(_ trimmed: Substring) -> (Int, String)? {
+        guard trimmed.utf8.first == UInt8(ascii: "#") else { return nil }
         let level = trimmed.prefix(while: { $0 == "#" }).count
         guard (1...6).contains(level) else { return nil }
         let rest = trimmed.dropFirst(level)
@@ -184,7 +292,7 @@ struct Parser {
     }
 
     /// `- item`, `* item`, `+ item`, `1. item` or `1) item`, with the indent in columns (a tab is 4).
-    private static func listItem(_ line: String) -> (Int, Int?, String)? {
+    private static func listItem(_ line: Substring) -> (Int, Int?, String)? {
         let leading = line.prefix(while: { $0 == " " || $0 == "\t" })
         let indent = leading.reduce(0) { $0 + ($1 == "\t" ? 4 : 1) }
         let rest = line.dropFirst(leading.count)
@@ -210,7 +318,7 @@ struct Parser {
     }
 
     /// ```` ```swift ```` → ("```", "swift").
-    static func openingFence(_ trimmed: String) -> (Substring, String?)? {
+    static func openingFence(_ trimmed: Substring) -> (Substring, String?)? {
         guard let first = trimmed.first, first == "`" || first == "~" else { return nil }
         let fence = trimmed.prefix(while: { $0 == first })
         guard fence.count >= 3 else { return nil }
@@ -221,8 +329,8 @@ struct Parser {
         return (fence, language)
     }
 
-    static func isClosingFence(_ line: String, for fence: Substring) -> Bool {
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
+    static func isClosingFence(_ line: Substring, for fence: Substring) -> Bool {
+        let trimmed = line.trimmingSpaces
         guard let mark = fence.first else { return false }
         return trimmed.count >= fence.count && trimmed.allSatisfy { $0 == mark }
     }

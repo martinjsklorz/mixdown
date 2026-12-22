@@ -23,15 +23,19 @@ public struct NoteChatIndex: Sendable {
         public var embedding: TextEmbedding?
         /// How often each search term (see `NoteChatText.terms(in:)`) occurs in `text` and the
         /// note's title. Worked out again rather than saved.
-        var terms: [String: Int]
+        var terms: [String: Int] { didSet { termCount = Self.count(of: terms) } }
+        /// How many terms it has, each as often as it occurs.
+        private(set) var termCount: Int
 
-        init(noteURL: URL, line: Int, section: String?, time: String?, text: String, title: String) {
+        /// - Parameter titleTerms: The `NoteChatText.terms(in:)` of the note's title.
+        init(noteURL: URL, line: Int, section: String?, time: String?, text: String, titleTerms: [String]) {
             self.noteURL = noteURL
             self.line = line
             self.section = section
             self.time = time
             self.text = text
-            self.terms = Self.terms(text: text, title: title)
+            self.terms = Self.terms(text: text, titleTerms: titleTerms)
+            self.termCount = Self.count(of: terms)
         }
 
         /// Whether it's from a summary rather than a transcript, which makes it a good overview.
@@ -39,11 +43,15 @@ public struct NoteChatIndex: Sendable {
             ![MarkdownNoteRenderer.transcriptHeading, MarkdownNoteRenderer.translationHeading].contains(section ?? "")
         }
 
-        fileprivate static func terms(text: String, title: String) -> [String: Int] {
-            var terms: [String: Int] = [:]
-            for term in NoteChatText.terms(in: text) + NoteChatText.terms(in: title) { terms[term, default: 0] += 1 }
+        fileprivate static func terms(text: String, titleTerms: [String]) -> [String: Int] {
+            let textTerms = NoteChatText.terms(in: text)
+            var terms = [String: Int](minimumCapacity: textTerms.count + titleTerms.count)
+            for term in textTerms { terms[term, default: 0] += 1 }
+            for term in titleTerms { terms[term, default: 0] += 1 }
             return terms
         }
+
+        private static func count(of terms: [String: Int]) -> Int { terms.values.reduce(0, +) }
     }
 
     struct Entry: Sendable, Codable {
@@ -88,6 +96,7 @@ public struct NoteChatIndex: Sendable {
     /// `note` in passages: up to `maxLinesPerPassage` consecutive lines of one section, of up to
     /// `maxWordsPerPassage` words together, in order.
     public static func passages(of note: NoteDocument) -> [Passage] {
+        let titleTerms = NoteChatText.terms(in: note.title)
         var passages: [Passage] = []
         var lines: [String] = []
         var first: (number: Int, line: NoteSearchIndex.Line)?
@@ -102,7 +111,7 @@ public struct NoteChatIndex: Sendable {
                         section: first.line.section,
                         time: first.line.time,
                         text: lines.joined(separator: "\n"),
-                        title: note.title
+                        titleTerms: titleTerms
                     )
                 )
             }
@@ -111,7 +120,26 @@ public struct NoteChatIndex: Sendable {
             wordCount = 0
         }
 
+        /// Adds a line's `words`, or several of them in one, to the passage, or to the next one if
+        /// they don't fit.
+        func add(_ words: ArraySlice<Substring>, wordCount count: Int, of line: NoteSearchIndex.Line, number: Int) {
+            if first?.line.section != line.section || lines.count >= maxLinesPerPassage
+                || wordCount + count > maxWordsPerPassage
+            {
+                flush()
+            }
+            if first == nil { first = (number, line) }
+            lines.append(words.joined(separator: " "))
+            wordCount += count
+        }
+
         for (number, line) in NoteSearchIndex.lines(of: note).enumerated() {
+            // Most lines are short enough and have their words a space apart, so they're taken whole.
+            let spaceCount = line.text.utf8.count { $0 == 0x20 }
+            if spaceCount < maxWordsPerPassage, line.text.isWhitespaceCollapsed {
+                add([line.text[...]], wordCount: spaceCount + 1, of: line, number: number)
+                continue
+            }
             var words = line.text.split(separator: " ")[...]
             // A long line becomes several passages, all pointing at it.
             while words.count > maxWordsPerPassage {
@@ -121,14 +149,7 @@ public struct NoteChatIndex: Sendable {
                 flush()
                 words = words.dropFirst(maxWordsPerPassage)
             }
-            if first?.line.section != line.section || lines.count >= maxLinesPerPassage
-                || wordCount + words.count > maxWordsPerPassage
-            {
-                flush()
-            }
-            if first == nil { first = (number, line) }
-            lines.append(words.joined(separator: " "))
-            wordCount += words.count
+            add(words, wordCount: words.count, of: line, number: number)
         }
         flush()
         return passages
@@ -328,17 +349,19 @@ public struct NoteChatIndex: Sendable {
         let k1 = 1.2
         let b = 0.75
         let count = Double(passages.count)
-        let lengths = passages.map { Double($0.terms.values.reduce(0, +)) }
-        let averageLength = max(lengths.reduce(0, +) / max(count, 1), 1)
-        let weights = queryTerms.map { term in
-            let frequency = Double(passages.count { $0.terms[term] != nil })
+        let averageLength = max(Double(passages.reduce(0) { $0 + $1.termCount }) / max(count, 1), 1)
+        // Looked up once: how often each term is in each passage, then how many passages have it.
+        let occurrences = queryTerms.map { term in passages.map { $0.terms[term] ?? 0 } }
+        let weights = occurrences.map { occurrences in
+            let frequency = Double(occurrences.count { $0 > 0 })
             return log(1 + (count - frequency + 0.5) / (frequency + 0.5))
         }
         return passages.indices.map { index in
-            zip(queryTerms, weights).reduce(0) { score, item in
-                guard let occurrences = passages[index].terms[item.0] else { return score }
-                let tf = Double(occurrences)
-                return score + item.1 * tf * (k1 + 1) / (tf + k1 * (1 - b + b * lengths[index] / averageLength))
+            let length = Double(passages[index].termCount)
+            return zip(occurrences, weights).reduce(0) { score, item in
+                let tf = Double(item.0[index])
+                guard tf > 0 else { return score }
+                return score + item.1 * tf * (k1 + 1) / (tf + k1 * (1 - b + b * length / averageLength))
             }
         }
     }
@@ -346,7 +369,7 @@ public struct NoteChatIndex: Sendable {
     // MARK: Saving
 
     /// One note's entry, in the file `save(in:)` writes for it.
-    private struct SavedNote: Codable {
+    private struct SavedNote: Codable, Sendable {
         var version: Int
         var id: String
         var entry: Entry
@@ -392,18 +415,19 @@ public struct NoteChatIndex: Sendable {
     public static func load(from directory: URL) -> NoteChatIndex {
         let fileManager = FileManager.default
         let files = (try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-        let decoder = PropertyListDecoder()
         var index = NoteChatIndex()
-        for file in files where file.pathExtension == "plist" {
+        // On all cores: Chat waits for it when it's first opened.
+        let notes = files.filter { $0.pathExtension == "plist" }.concurrentMap { file -> SavedNote? in
             guard let data = try? Data(contentsOf: file),
-                let saved = try? decoder.decode(SavedNote.self, from: data),
+                let saved = try? PropertyListDecoder().decode(SavedNote.self, from: data),
                 saved.version == formatVersion, file.lastPathComponent == fileName(forID: saved.id)
             else {
-                try? fileManager.removeItem(at: file)
-                continue
+                try? FileManager.default.removeItem(at: file)
+                return nil
             }
-            index.entries[saved.id] = saved.entry
+            return saved
         }
+        for saved in notes.compactMap(\.self) { index.entries[saved.id] = saved.entry }
         return index
     }
 
@@ -435,6 +459,7 @@ extension NoteChatIndex.Passage: Codable {
         text = try container.decode(String.self, forKey: .text)
         embedding = try container.decodeIfPresent(TextEmbedding.self, forKey: .embedding)
         terms = [:]
+        termCount = 0
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -459,8 +484,9 @@ extension NoteChatIndex.Entry {
         title = try container.decode(String.self, forKey: .title)
         isEmbedded = try container.decode(Bool.self, forKey: .isEmbedded)
         passages = try container.decode([NoteChatIndex.Passage].self, forKey: .passages)
+        let titleTerms = NoteChatText.terms(in: title)
         for index in passages.indices {
-            passages[index].terms = NoteChatIndex.Passage.terms(text: passages[index].text, title: title)
+            passages[index].terms = NoteChatIndex.Passage.terms(text: passages[index].text, titleTerms: titleTerms)
         }
     }
 }
