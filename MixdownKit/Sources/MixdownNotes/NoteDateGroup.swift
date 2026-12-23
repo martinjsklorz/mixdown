@@ -21,6 +21,18 @@ public enum NoteDateGroup: Hashable, Sendable {
     }
 }
 
+extension NoteDateGroup {
+    /// Dates around `date`, which is in this group, that are surely in it too: the same day or, as
+    /// a month's first week may be in another group, the same month up to that day.
+    fileprivate func dates(around date: Date, calendar: Calendar) -> Range<Date> {
+        guard let day = calendar.dateInterval(of: .day, for: date) else { return date..<date }
+        switch self {
+        case .today, .previousSevenDays: return day.start..<day.end
+        case .month(let start): return min(start, day.start)..<day.end
+        }
+    }
+}
+
 /// A run of notes listed under one heading: the pinned notes, or notes that share a
 /// `NoteDateGroup`.
 public struct NoteSection: Sendable, Equatable, Identifiable {
@@ -43,8 +55,16 @@ public struct NoteSection: Sendable, Equatable, Identifiable {
     ) -> [NoteSection] {
         let pinned = notes.filter(\.isPinned)
         var sections = pinned.isEmpty ? [] : [NoteSection(group: .pinned, notes: pinned)]
+        // The dates the last group worked out covers, as most notes share it with the one before:
+        // the calendar takes a while to ask for each note, and the sidebar asks as it's drawn.
+        var current: (group: NoteDateGroup, dates: Range<Date>)?
         for note in notes where !note.isPinned {
-            let group = Group.date(NoteDateGroup(date: note.createdAt, now: now, calendar: calendar))
+            if current?.dates.contains(note.createdAt) != true {
+                let group = NoteDateGroup(date: note.createdAt, now: now, calendar: calendar)
+                current = (group, group.dates(around: note.createdAt, calendar: calendar))
+            }
+            guard let current else { continue }
+            let group = Group.date(current.group)
             if sections.last?.group == group {
                 sections[sections.count - 1].notes.append(note)
             } else {

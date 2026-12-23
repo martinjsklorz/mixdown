@@ -76,6 +76,7 @@ public enum TranscriptMerger {
             sources
             .filter { $0.device.kind == .systemAudio }
             .flatMap(\.transcript.segments)
+            .map(EchoReferenceSegment.init)
 
         var merged: [(segment: TranscriptSegment, order: Int)] = []
         for (order, source) in sources.enumerated() {
@@ -104,6 +105,24 @@ public enum TranscriptMerger {
     /// Whether most of `segment`'s word pairs were said, in the same order, in `reference` at the
     /// same time.
     static func isEcho(_ segment: TranscriptSegment, of reference: [TranscriptSegment]) -> Bool {
+        isEcho(segment, of: reference.map(EchoReferenceSegment.init))
+    }
+
+    /// A segment of system audio to look for echo of, split into words once for all of the
+    /// microphone segments it's compared with.
+    private struct EchoReferenceSegment {
+        let start: TimeInterval
+        let end: TimeInterval
+        let words: [Word]
+
+        init(_ segment: TranscriptSegment) {
+            start = segment.start
+            end = segment.end
+            words = TranscriptMerger.words(in: segment.text)
+        }
+    }
+
+    private static func isEcho(_ segment: TranscriptSegment, of reference: [EchoReferenceSegment]) -> Bool {
         let spoken = words(in: segment.text)
         guard spoken.reduce(0, { $0 + $1.weight }) >= echoMinimumWords else { return false }
         let pairs = wordPairs(spoken)
@@ -131,8 +150,9 @@ public enum TranscriptMerger {
 
     /// The words of `segment` that were probably said between `from` and `to`. Engines only time
     /// whole segments, so this assumes an even pace through each one.
-    private static func words(of segment: TranscriptSegment, saidFrom from: TimeInterval, to: TimeInterval) -> [Word] {
-        let spoken = words(in: segment.text)
+    private static func words(of segment: EchoReferenceSegment, saidFrom from: TimeInterval, to: TimeInterval) -> [Word]
+    {
+        let spoken = segment.words
         let total = spoken.reduce(0) { $0 + $1.weight }
         guard total > 0 else { return [] }
         let secondsPerWeight = max(segment.end - segment.start, 0) / total
@@ -170,6 +190,7 @@ public enum TranscriptMerger {
     /// without a dictionary, so each of their characters is a word of its own, weighted as by
     /// `TextTokens`.
     static func words(in text: String) -> [Word] {
+        if text.isPlainLatin { return plainLatinWords(in: text) }
         let text = text.lowercased().filter { $0 != "'" && $0 != "\u{2019}" }
         var words: [Word] = []
         var wordStart: String.Index?
@@ -192,5 +213,45 @@ public enum TranscriptMerger {
             words.append(Word(text: text[start...], weight: 1))
         }
         return words
+    }
+
+    /// `words(in:)` of `isPlainLatin` text, told by its bytes.
+    private static func plainLatinWords(in text: String) -> [Word] {
+        var text = text.lowercased()
+        return text.withUTF8 { bytes in
+            var words: [Word] = []
+            var word: [UInt8] = []
+            func endWord() {
+                guard !word.isEmpty else { return }
+                words.append(Word(text: Substring(decoding: word, as: UTF8.self), weight: 1))
+                word.removeAll(keepingCapacity: true)
+            }
+            var index = 0
+            while index < bytes.count {
+                switch bytes[index] {
+                case UInt8(ascii: "a")...UInt8(ascii: "z"), UInt8(ascii: "0")...UInt8(ascii: "9"):
+                    word.append(bytes[index])
+                    index += 1
+                case UInt8(ascii: "'"):
+                    index += 1
+                // Letters, but for `×` and `÷`.
+                case 0xC3 where bytes[index + 1] != 0x97 && bytes[index + 1] != 0xB7:
+                    word.append(contentsOf: bytes[index...(index + 1)])
+                    index += 2
+                case 0xC3:
+                    endWord()
+                    index += 2
+                // Punctuation, which `’` isn't.
+                case 0xE2:
+                    if bytes[index + 2] != 0x99 { endWord() }
+                    index += 3
+                default:
+                    endWord()
+                    index += 1
+                }
+            }
+            endWord()
+            return words
+        }
     }
 }

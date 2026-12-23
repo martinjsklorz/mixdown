@@ -104,7 +104,7 @@ extension NoteDocument {
     private static func headings(in lines: [String]) -> [Heading] {
         let bodyStart = Frontmatter.end(of: lines).map { $0 + 1 } ?? 0
         return linesOutsideCode(lines, from: bodyStart).compactMap { index in
-            guard let (level, text) = Parser.atxHeading(lines[index].trimmingCharacters(in: .whitespaces)) else {
+            guard let (level, text) = Parser.atxHeading(lines[index][...].trimmingSpaces) else {
                 return nil
             }
             return Heading(index: index, level: level, text: unescaped(text).trimmingCharacters(in: .whitespaces))

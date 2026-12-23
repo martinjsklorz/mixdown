@@ -45,6 +45,9 @@ public enum NoteSearchIndex {
             .map(MarkdownBlock.plainText)
     )
 
+    /// In UTF-8 bytes, to tell most lines aren't one without comparing them.
+    private static let longestPlaceholder = placeholders.map(\.utf8.count).max() ?? 0
+
     // MARK: Items
 
     /// The note's item, then an item per line in `lines(of:)`, numbered in that order.
@@ -106,15 +109,35 @@ public enum NoteSearchIndex {
             case .rule:
                 continue
             }
-            var time: String?
-            if let match = text.firstMatch(of: /^\[(\d+:\d{2}:\d{2})\]\s*/) {
-                time = String(match.1)
-                text.removeSubrange(match.range)
-            }
-            guard !text.isEmpty, !placeholders.contains(text) else { continue }
+            let time = removeTimestamp(from: &text)
+            guard !text.isEmpty, text.utf8.count > longestPlaceholder || !placeholders.contains(text) else { continue }
             lines.append(Line(block: index, text: text, section: section, time: time))
         }
         return lines
+    }
+
+    /// Takes the timestamp and the space after it off the start of a transcript line like
+    /// `[00:12:34] Me: Hello`, and returns it, like `00:12:34`.
+    private static func removeTimestamp(from text: inout String) -> String? {
+        guard text.utf8.first == UInt8(ascii: "[") else { return nil }
+        // The way `MarkdownNoteRenderer` writes it, `[00:12:34] ` and text, without a regular
+        // expression, as there's one on every line.
+        let isWrittenByMixdown = text.withUTF8 { bytes in
+            bytes.count > 11 && bytes[9] == UInt8(ascii: "]") && bytes[10] == 0x20 && (0x21...0x7E).contains(bytes[11])
+                && (1...8).allSatisfy {
+                    $0 % 3 == 0 ? bytes[$0] == UInt8(ascii: ":") : (0x30...0x39).contains(bytes[$0])
+                }
+        }
+        if isWrittenByMixdown {
+            let start = text.utf8.startIndex
+            let time = String(text[text.utf8.index(after: start)..<text.utf8.index(start, offsetBy: 9)])
+            text = String(text[text.utf8.index(start, offsetBy: 11)...])
+            return time
+        }
+        guard let match = text.firstMatch(of: /^\[(\d+:\d{2}:\d{2})\]\s*/) else { return nil }
+        let time = String(match.1)
+        text.removeSubrange(match.range)
+        return time
     }
 
     // MARK: Identifiers
@@ -210,14 +233,16 @@ public enum NoteSearchIndex {
     /// A 64-bit FNV-1a hash of `fields`, in hex. Stable between launches, unlike `Hasher`.
     static func hash(_ fields: [String]) -> String {
         var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-        func add(_ byte: UInt8) {
-            hash ^= UInt64(byte)
+        for var field in fields {
+            hash = field.withUTF8 { bytes in
+                // A variable of its own, which can stay in a register: notes are long.
+                var hash = hash
+                for byte in bytes { hash = (hash ^ UInt64(byte)) &* 0x100_0000_01b3 }
+                return hash
+            }
+            // A separator no field contains (a zero byte), so moving text between fields changes
+            // the hash.
             hash &*= 0x100_0000_01b3
-        }
-        for field in fields {
-            field.utf8.forEach(add)
-            // A separator no field contains, so moving text between fields changes the hash.
-            add(0)
         }
         return String(hash, radix: 16)
     }
